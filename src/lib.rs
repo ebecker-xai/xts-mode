@@ -159,7 +159,15 @@ use core::convert::TryFrom;
 
 pub use cipher::array::{self, Array};
 use cipher::consts::U16;
-use cipher::{BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser};
+use cipher::inout::InOutBuf;
+use cipher::typenum::Unsigned;
+use cipher::{
+    BlockCipherDecBackend, BlockCipherDecClosure, BlockCipherDecrypt, BlockCipherEncBackend,
+    BlockCipherEncClosure, BlockCipherEncrypt, BlockSizeUser, ParBlocks,
+};
+
+const BLOCK_SIZE: usize = 16;
+const TWEAK_BATCH: usize = 64;
 
 /// Xts128 block cipher. Does not implement implement BlockMode due to XTS differences detailed
 /// [here](https://github.com/RustCrypto/block-ciphers/issues/48#issuecomment-574440662).
@@ -197,53 +205,17 @@ where
     /// - If there's less than a single block in the sector.
     pub fn encrypt_sector(&self, sector: &mut [u8], mut tweak: Array<u8, U16>) {
         assert!(
-            sector.len() >= 16,
+            sector.len() >= BLOCK_SIZE,
             "AES-XTS needs at least one complete block in each sector"
         );
 
         // Compute tweak
         self.cipher_2.encrypt_block(&mut tweak);
 
-        let block_count = sector.len() / 16;
-
-        for i in (0..sector.len()).step_by(16).take(block_count - 1) {
-            let block = Array::slice_as_mut_array(&mut sector[i..i + 16]).unwrap();
-
-            xor(block, &tweak);
-            self.cipher_1.encrypt_block(block);
-            xor(block, &tweak);
-
-            tweak = galois_field_128_mul_le(tweak);
-        }
-
-        {
-            let block =
-                Array::slice_as_mut_array(&mut sector[16 * (block_count - 1)..16 * block_count])
-                    .unwrap();
-
-            xor(block, &tweak);
-            self.cipher_1.encrypt_block(block);
-            xor(block, &tweak);
-        }
-
-        let remainder = sector.len() % 16;
-        if remainder != 0 {
-            let last_tweak = galois_field_128_mul_le(tweak);
-
-            let (full_block, partial_block) = sector[16 * (block_count - 1)..].split_at_mut(16);
-            let (last_ciphertext, cipher_plaintext) = full_block.split_at(remainder);
-
-            let mut last_block = Array([0u8; 16]);
-            last_block[..remainder].copy_from_slice(partial_block);
-            last_block[remainder..].copy_from_slice(cipher_plaintext);
-
-            xor(&mut last_block, &last_tweak);
-            self.cipher_1.encrypt_block(&mut last_block);
-            xor(&mut last_block, &last_tweak);
-
-            partial_block.copy_from_slice(last_ciphertext);
-            full_block.copy_from_slice(&last_block);
-        }
+        self.cipher_1.encrypt_with_backend(SectorEncClosure {
+            initial_tweak: u128::from_le_bytes(tweak.0),
+            sector,
+        });
     }
 
     /// Encrypts a whole area in place, usually consisting of multiple sectors.
@@ -260,20 +232,46 @@ where
         first_sector_index: u128,
         get_tweak_fn: impl Fn(u128) -> Array<u8, U16>,
     ) {
-        let area_len = area.len();
-        let mut chunks = area.chunks_exact_mut(sector_size);
-        for (i, chunk) in (&mut chunks).enumerate() {
-            let tweak = get_tweak_fn(
-                u128::try_from(i).expect("usize cannot be bigger than u128") + first_sector_index,
-            );
-            self.encrypt_sector(chunk, tweak);
+        assert!(sector_size != 0, "sector size cannot be zero");
+        if area.is_empty() {
+            return;
         }
-        let remainder = chunks.into_remainder();
+
+        let full_sectors = area.len() / sector_size;
+        let (full_area, remainder) = area.split_at_mut(full_sectors * sector_size);
+
+        if full_sectors > 0 {
+            assert!(
+                sector_size >= BLOCK_SIZE,
+                "AES-XTS needs at least one complete block in each sector"
+            );
+
+            let mut tweaks = [Array([0u8; BLOCK_SIZE]); TWEAK_BATCH];
+            let batch_bytes = sector_size.saturating_mul(TWEAK_BATCH);
+            let mut sector_offset = 0usize;
+
+            for batch in full_area.chunks_mut(batch_bytes) {
+                let n = batch.len() / sector_size;
+                for (j, tw) in tweaks[..n].iter_mut().enumerate() {
+                    let idx = u128::try_from(sector_offset + j)
+                        .expect("usize cannot be bigger than u128")
+                        + first_sector_index;
+                    *tw = get_tweak_fn(idx);
+                }
+                self.cipher_2.encrypt_blocks(&mut tweaks[..n]);
+                self.cipher_1.encrypt_with_backend(AreaEncClosure {
+                    sector_size,
+                    initial_tweaks: &tweaks[..n],
+                    area: batch,
+                });
+                sector_offset += n;
+            }
+        }
 
         if !remainder.is_empty() {
-            let i = area_len / sector_size;
             let tweak = get_tweak_fn(
-                u128::try_from(i).expect("usize cannot be bigger than u128") + first_sector_index,
+                u128::try_from(full_sectors).expect("usize cannot be bigger than u128")
+                    + first_sector_index,
             );
             self.encrypt_sector(remainder, tweak);
         }
@@ -290,56 +288,17 @@ where
     /// - If there's less than a single block in the sector.
     pub fn decrypt_sector(&self, sector: &mut [u8], mut tweak: Array<u8, U16>) {
         assert!(
-            sector.len() >= 16,
+            sector.len() >= BLOCK_SIZE,
             "AES-XTS needs at least one complete block in each sector"
         );
 
         // Compute tweak
         self.cipher_2.encrypt_block(&mut tweak);
 
-        let block_count = sector.len() / 16;
-
-        for i in (0..sector.len()).step_by(16).take(block_count - 1) {
-            let block = Array::slice_as_mut_array(&mut sector[i..i + 16]).unwrap();
-
-            xor(block, &tweak);
-            self.cipher_1.decrypt_block(block);
-            xor(block, &tweak);
-
-            tweak = galois_field_128_mul_le(tweak);
-        }
-
-        let remainder = sector.len() % 16;
-        if remainder != 0 {
-            let next_to_last_tweak = tweak;
-            let last_tweak = galois_field_128_mul_le(tweak);
-
-            let (full_block, partial_block) = sector[16 * (block_count - 1)..].split_at_mut(16);
-            let full_block = Array::slice_as_mut_array(full_block).unwrap();
-
-            xor(full_block, &last_tweak);
-            self.cipher_1.decrypt_block(full_block);
-            xor(full_block, &last_tweak);
-
-            let (last_plaintext, cipher_plaintext) = full_block.split_at(remainder);
-
-            let mut last_block = Array([0u8; 16]);
-            last_block[..remainder].copy_from_slice(partial_block);
-            last_block[remainder..].copy_from_slice(cipher_plaintext);
-
-            xor(&mut last_block, &next_to_last_tweak);
-            self.cipher_1.decrypt_block(&mut last_block);
-            xor(&mut last_block, &next_to_last_tweak);
-
-            partial_block.copy_from_slice(last_plaintext);
-            full_block.copy_from_slice(&last_block);
-        } else {
-            let block = Array::slice_as_mut_array(&mut sector[16 * (block_count - 1)..]).unwrap();
-
-            xor(block, &tweak);
-            self.cipher_1.decrypt_block(block);
-            xor(block, &tweak);
-        }
+        self.cipher_1.decrypt_with_backend(SectorDecClosure {
+            initial_tweak: u128::from_le_bytes(tweak.0),
+            sector,
+        });
     }
 
     /// Decrypts a whole area in place, usually consisting of multiple sectors.
@@ -356,20 +315,46 @@ where
         first_sector_index: u128,
         get_tweak_fn: impl Fn(u128) -> Array<u8, U16>,
     ) {
-        let area_len = area.len();
-        let mut chunks = area.chunks_exact_mut(sector_size);
-        for (i, chunk) in (&mut chunks).enumerate() {
-            let tweak = get_tweak_fn(
-                u128::try_from(i).expect("usize cannot be bigger than u128") + first_sector_index,
-            );
-            self.decrypt_sector(chunk, tweak);
+        assert!(sector_size != 0, "sector size cannot be zero");
+        if area.is_empty() {
+            return;
         }
-        let remainder = chunks.into_remainder();
+
+        let full_sectors = area.len() / sector_size;
+        let (full_area, remainder) = area.split_at_mut(full_sectors * sector_size);
+
+        if full_sectors > 0 {
+            assert!(
+                sector_size >= BLOCK_SIZE,
+                "AES-XTS needs at least one complete block in each sector"
+            );
+
+            let mut tweaks = [Array([0u8; BLOCK_SIZE]); TWEAK_BATCH];
+            let batch_bytes = sector_size.saturating_mul(TWEAK_BATCH);
+            let mut sector_offset = 0usize;
+
+            for batch in full_area.chunks_mut(batch_bytes) {
+                let n = batch.len() / sector_size;
+                for (j, tw) in tweaks[..n].iter_mut().enumerate() {
+                    let idx = u128::try_from(sector_offset + j)
+                        .expect("usize cannot be bigger than u128")
+                        + first_sector_index;
+                    *tw = get_tweak_fn(idx);
+                }
+                self.cipher_2.encrypt_blocks(&mut tweaks[..n]);
+                self.cipher_1.decrypt_with_backend(AreaDecClosure {
+                    sector_size,
+                    initial_tweaks: &tweaks[..n],
+                    area: batch,
+                });
+                sector_offset += n;
+            }
+        }
 
         if !remainder.is_empty() {
-            let i = area_len / sector_size;
             let tweak = get_tweak_fn(
-                u128::try_from(i).expect("usize cannot be bigger than u128") + first_sector_index,
+                u128::try_from(full_sectors).expect("usize cannot be bigger than u128")
+                    + first_sector_index,
             );
             self.decrypt_sector(remainder, tweak);
         }
@@ -384,17 +369,213 @@ pub fn get_tweak_default(sector_index: u128) -> Array<u8, U16> {
 }
 
 #[inline(always)]
-fn xor(buf: &mut [u8], key: &[u8]) {
-    debug_assert_eq!(buf.len(), key.len());
-    for (a, b) in buf.iter_mut().zip(key) {
-        *a ^= *b;
+fn gf_mul(tweak: u128) -> u128 {
+    let carry = (tweak >> 127).wrapping_neg() & 0x87;
+    (tweak << 1) ^ carry
+}
+
+#[inline(always)]
+fn xor_block(block: [u8; BLOCK_SIZE], tweak: u128) -> [u8; BLOCK_SIZE] {
+    (u128::from_le_bytes(block) ^ tweak).to_le_bytes()
+}
+
+#[inline(always)]
+fn encrypt_sector_with_backend<B: BlockCipherEncBackend<BlockSize = U16>>(
+    backend: &B,
+    mut tweak: u128,
+    sector: &mut [u8],
+) {
+    let (mut blocks, tail) = InOutBuf::from(sector).into_chunks::<U16>();
+
+    {
+        let mut cur = blocks.reborrow();
+        if B::ParBlocksSize::USIZE > 1 && cur.len() >= B::ParBlocksSize::USIZE {
+            let mut tweaks = ParBlocks::<B>::default();
+            let (par_chunks, rem) = cur.into_chunks::<B::ParBlocksSize>();
+            for mut chunk in par_chunks {
+                let out = chunk.get_out();
+                for (b, tw) in out.iter_mut().zip(tweaks.iter_mut()) {
+                    tw.0 = tweak.to_le_bytes();
+                    b.0 = xor_block(b.0, tweak);
+                    tweak = gf_mul(tweak);
+                }
+                backend.encrypt_par_blocks_inplace(out);
+                for (b, tw) in out.iter_mut().zip(tweaks.iter()) {
+                    b.0 = xor_block(b.0, u128::from_le_bytes(tw.0));
+                }
+            }
+            cur = rem;
+        }
+
+        for mut blk in cur {
+            let out = blk.get_out();
+            out.0 = xor_block(out.0, tweak);
+            backend.encrypt_block_inplace(out);
+            out.0 = xor_block(out.0, tweak);
+            tweak = gf_mul(tweak);
+        }
+    }
+
+    if !tail.is_empty() {
+        let r = tail.len();
+        let tail_out = tail.into_out();
+        let last_block = blocks
+            .get_out()
+            .last_mut()
+            .expect("sector.len() >= 16 guarantees at least one full block");
+
+        let mut stolen = last_block.0;
+        let mut tail_in = [0u8; BLOCK_SIZE];
+        tail_in[..r].copy_from_slice(tail_out);
+        tail_out.copy_from_slice(&stolen[..r]);
+        stolen[..r].copy_from_slice(&tail_in[..r]);
+
+        let mut x = Array(xor_block(stolen, tweak));
+        backend.encrypt_block_inplace(&mut x);
+        last_block.0 = xor_block(x.0, tweak);
     }
 }
 
-fn galois_field_128_mul_le(tweak_source: Array<u8, U16>) -> Array<u8, U16> {
-    let tweak_source = u128::from_le_bytes(tweak_source.0);
-    // Get the special value 0x87 if the high bit is set
-    let special = ((tweak_source as i128 >> 127) & 0x87) as u128;
-    let tweak = tweak_source << 1 ^ special;
-    Array(tweak.to_le_bytes())
+#[inline(always)]
+fn decrypt_sector_with_backend<B: BlockCipherDecBackend<BlockSize = U16>>(
+    backend: &B,
+    mut tweak: u128,
+    sector: &mut [u8],
+) {
+    let rem_len = sector.len() % BLOCK_SIZE;
+    let full_bytes = if rem_len == 0 {
+        sector.len()
+    } else {
+        sector.len() - rem_len - BLOCK_SIZE
+    };
+
+    let (full_sector, cts_sector) = sector.split_at_mut(full_bytes);
+    let (mut blocks, _) = InOutBuf::from(full_sector).into_chunks::<U16>();
+
+    if B::ParBlocksSize::USIZE > 1 && blocks.len() >= B::ParBlocksSize::USIZE {
+        let mut tweaks = ParBlocks::<B>::default();
+        let (par_chunks, rem) = blocks.into_chunks::<B::ParBlocksSize>();
+        for mut chunk in par_chunks {
+            let out = chunk.get_out();
+            for (b, tw) in out.iter_mut().zip(tweaks.iter_mut()) {
+                tw.0 = tweak.to_le_bytes();
+                b.0 = xor_block(b.0, tweak);
+                tweak = gf_mul(tweak);
+            }
+            backend.decrypt_par_blocks_inplace(out);
+            for (b, tw) in out.iter_mut().zip(tweaks.iter()) {
+                b.0 = xor_block(b.0, u128::from_le_bytes(tw.0));
+            }
+        }
+        blocks = rem;
+    }
+
+    for mut blk in blocks {
+        let out = blk.get_out();
+        out.0 = xor_block(out.0, tweak);
+        backend.decrypt_block_inplace(out);
+        out.0 = xor_block(out.0, tweak);
+        tweak = gf_mul(tweak);
+    }
+
+    if rem_len != 0 {
+        let t_prev = tweak;
+        let t_last = gf_mul(t_prev);
+
+        let (penult, partial) = cts_sector.split_at_mut(BLOCK_SIZE);
+        let mut c_penult = [0u8; BLOCK_SIZE];
+        c_penult.copy_from_slice(penult);
+
+        let mut pp = Array(xor_block(c_penult, t_last));
+        backend.decrypt_block_inplace(&mut pp);
+        let pp = xor_block(pp.0, t_last);
+
+        let mut reconstructed = pp;
+        reconstructed[..rem_len].copy_from_slice(partial);
+
+        let mut p_penult = Array(xor_block(reconstructed, t_prev));
+        backend.decrypt_block_inplace(&mut p_penult);
+        let p_penult = xor_block(p_penult.0, t_prev);
+
+        penult.copy_from_slice(&p_penult);
+        partial.copy_from_slice(&pp[..rem_len]);
+    }
+}
+
+struct SectorEncClosure<'a> {
+    initial_tweak: u128,
+    sector: &'a mut [u8],
+}
+
+impl BlockSizeUser for SectorEncClosure<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherEncClosure for SectorEncClosure<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherEncBackend<BlockSize = U16>>(self, backend: &B) {
+        encrypt_sector_with_backend(backend, self.initial_tweak, self.sector);
+    }
+}
+
+struct SectorDecClosure<'a> {
+    initial_tweak: u128,
+    sector: &'a mut [u8],
+}
+
+impl BlockSizeUser for SectorDecClosure<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherDecClosure for SectorDecClosure<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherDecBackend<BlockSize = U16>>(self, backend: &B) {
+        decrypt_sector_with_backend(backend, self.initial_tweak, self.sector);
+    }
+}
+
+struct AreaEncClosure<'a> {
+    sector_size: usize,
+    initial_tweaks: &'a [Array<u8, U16>],
+    area: &'a mut [u8],
+}
+
+impl BlockSizeUser for AreaEncClosure<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherEncClosure for AreaEncClosure<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherEncBackend<BlockSize = U16>>(self, backend: &B) {
+        for (init_tw, sector) in self
+            .initial_tweaks
+            .iter()
+            .zip(self.area.chunks_exact_mut(self.sector_size))
+        {
+            encrypt_sector_with_backend(backend, u128::from_le_bytes(init_tw.0), sector);
+        }
+    }
+}
+
+struct AreaDecClosure<'a> {
+    sector_size: usize,
+    initial_tweaks: &'a [Array<u8, U16>],
+    area: &'a mut [u8],
+}
+
+impl BlockSizeUser for AreaDecClosure<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherDecClosure for AreaDecClosure<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherDecBackend<BlockSize = U16>>(self, backend: &B) {
+        for (init_tw, sector) in self
+            .initial_tweaks
+            .iter()
+            .zip(self.area.chunks_exact_mut(self.sector_size))
+        {
+            decrypt_sector_with_backend(backend, u128::from_le_bytes(init_tw.0), sector);
+        }
+    }
 }
